@@ -28,6 +28,7 @@ pub mod persistence;
 pub mod plugin_ui;
 pub mod quicklist;
 pub mod recent_files;
+pub mod recovery;
 pub mod regex;
 pub mod register;
 pub mod scrollbar;

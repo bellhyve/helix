@@ -56,6 +56,7 @@ mod test {
     mod quickfix;
     mod quicklist;
     mod recent_files;
+    mod recovery;
     #[cfg(unix)]
     mod remote;
     mod responsiveness;

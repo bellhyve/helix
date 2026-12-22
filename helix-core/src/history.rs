@@ -114,6 +114,15 @@ impl History {
         self.current
     }
 
+    /// Whether `revision` is `ancestor` itself or descends from it in the undo tree.
+    pub fn is_descendant_of(&self, mut revision: usize, ancestor: usize) -> bool {
+        // Parents always have smaller indices, even after branching from an undo.
+        while revision > ancestor {
+            revision = self.revisions[revision].parent;
+        }
+        revision == ancestor
+    }
+
     #[inline]
     pub const fn at_root(&self) -> bool {
         self.current == 0
@@ -172,8 +181,7 @@ impl History {
             // find a change that matches the primary selection
             .find(|(from, to, _fragment)| Range::new(*from, *to).overlaps(&primary_selection))
             // or use the first change
-            .or_else(|| current_revision.transaction.changes_iter().next())
-            .unwrap();
+            .or_else(|| current_revision.transaction.changes_iter().next())?;
         let pos = current_revision
             .transaction
             .changes()

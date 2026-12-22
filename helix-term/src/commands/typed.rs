@@ -19,6 +19,7 @@ use helix_view::editor::{CloseError, ConfigEvent, PendingQuit};
 use helix_view::expansion;
 use helix_view::handlers::BlameEvent;
 use helix_view::persistence;
+use helix_view::recovery;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -192,6 +193,221 @@ fn open(cx: &mut compositor::Context, args: Args, event: PromptEvent) -> anyhow:
     }
 
     open_impl(cx, args, Action::Replace)
+}
+
+fn preserve(cx: &mut compositor::Context, _args: Args, event: PromptEvent) -> anyhow::Result<()> {
+    if event != PromptEvent::Validate {
+        return Ok(());
+    }
+    let (view, doc) = current!(cx.editor);
+    let path = doc.preserve(view.id)?;
+    cx.editor
+        .set_status(format!("Preserved recovery snapshot: {}", path.display()));
+    Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct RecoveryDiskStatus {
+    size: Option<u64>,
+    // Keep filesystem precision when checking for changes during the prompt.
+    modified: Option<std::time::SystemTime>,
+}
+
+impl RecoveryDiskStatus {
+    fn sample(snapshot: &recovery::Snapshot) -> Self {
+        let metadata = snapshot
+            .path
+            .as_ref()
+            .and_then(|path| std::fs::metadata(snapshot.cwd.join(path)).ok());
+        Self {
+            size: metadata.as_ref().map(|metadata| metadata.len()),
+            modified: metadata.and_then(|metadata| metadata.modified().ok()),
+        }
+    }
+
+    /// Whether there is a file, and it is not the one the snapshot was taken over.
+    fn changed_since(self, saved: &recovery::RecoveryMetadata) -> bool {
+        let modified = self
+            .modified
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|duration| duration.as_secs());
+        self.size.is_some()
+            && (self.size != saved.original_size || modified != saved.original_modified)
+    }
+}
+
+fn recover(cx: &mut compositor::Context, args: Args, event: PromptEvent) -> anyhow::Result<()> {
+    if event != PromptEvent::Validate {
+        return Ok(());
+    }
+    // Deferred formatter/code-action tails can still request writes of the live buffer.
+    ensure!(
+        cx.editor.write_count == 0 && cx.jobs.wait_futures.is_empty(),
+        "Wait for pending saves and on-save jobs before recovering"
+    );
+    let config = cx.editor.config().recovery.clone();
+    let (view, doc) = current!(cx.editor);
+    let expected_view = view.id;
+    let expected_doc = doc.id();
+    if args.is_empty() {
+        ensure!(
+            !doc.is_modified(),
+            "Cannot recover into a modified buffer: save or undo its changes first"
+        );
+    }
+    let cwd = doc.recovery_cwd().to_owned();
+    let path = args.first().map(|arg| {
+        helix_stdx::path::canonicalize(helix_stdx::path::expand_tilde(std::path::Path::new(arg)))
+    });
+    let explicit = path.as_deref().and_then(|path| {
+        let result = recovery::read(path);
+        let looks_like_swap = path.file_name().is_some_and(|name| {
+            let name = name.to_string_lossy();
+            name.starts_with(".helix-recovery-") || name.starts_with(".helix-recovered-")
+        });
+        (result.is_ok() || looks_like_swap).then_some(result)
+    });
+    let swap_path = if let Some(result) = explicit {
+        result?;
+        path.as_ref().unwrap().clone()
+    } else {
+        let original = path.as_deref().or(doc.path());
+        let mut found = recovery::discover(&config, original, &cwd)?;
+        if path.is_none() {
+            found.discard_unchanged(doc.text());
+        }
+        cx.editor.exclude_own_recovery(&mut found);
+        match found.candidates.as_slice() {
+            [swap] => swap.clone(),
+            [] if !found.in_use.is_empty() => {
+                bail!("Nothing to recover: being edited in another Helix")
+            }
+            [] => match found.warnings.first() {
+                Some((path, error)) => bail!("Cannot recover {}: {error}", path.display()),
+                None => bail!("Nothing to recover"),
+            },
+            many => bail!(
+                "Multiple recovery files, newest first. Choose with :recover <file>: {}",
+                recovery::display_paths(many)
+            ),
+        }
+    };
+    let recovered = recovery::claim(&swap_path, &config)?;
+    let disk = RecoveryDiskStatus::sample(&recovered.snapshot);
+    if disk.changed_since(&recovered.metadata) {
+        // Install after the command prompt pops, retaining the claim until an answer.
+        cx.jobs.add(
+            Job::with_callback(async move {
+                Ok(job::Callback::EditorCompositor(Box::new(
+                    move |editor, compositor| {
+                        if editor.should_close() {
+                            return;
+                        }
+                        if view!(editor).id != expected_view || view!(editor).doc != expected_doc {
+                            editor.set_error("Recovery cancelled: current view or buffer changed");
+                            return;
+                        }
+                        let mut recovered = Some(recovered);
+                        compositor.push(Box::new(ui::Prompt::new(
+                            "The file on disk changed since this snapshot. Recover anyway? (y/N) "
+                                .into(),
+                            None,
+                            completers::none,
+                            move |cx, input, event| {
+                                if event == PromptEvent::Update {
+                                    return;
+                                }
+                                let Some(recovered) = recovered.take() else {
+                                    return;
+                                };
+                                if event != PromptEvent::Validate
+                                    || !(input.eq_ignore_ascii_case("y")
+                                        || input.eq_ignore_ascii_case("yes"))
+                                {
+                                    return;
+                                }
+                                if let Err(error) =
+                                    recover_impl(cx, recovered, expected_view, expected_doc, disk)
+                                {
+                                    cx.editor.set_error(format!("{error:#}"));
+                                }
+                            },
+                        )));
+                    },
+                )))
+            })
+            .wait_before_exiting(),
+        );
+        return Ok(());
+    }
+    recover_impl(cx, recovered, expected_view, expected_doc, disk)
+}
+
+fn recover_impl(
+    cx: &mut compositor::Context,
+    recovered: recovery::Recovery,
+    expected_view: ViewId,
+    expected_doc: DocumentId,
+    expected_disk: RecoveryDiskStatus,
+) -> anyhow::Result<()> {
+    ensure!(
+        !cx.editor.should_close()
+            && view!(cx.editor).id == expected_view
+            && view!(cx.editor).doc == expected_doc,
+        "Recovery cancelled: current view or buffer changed"
+    );
+    ensure!(
+        cx.editor.write_count == 0 && cx.jobs.wait_futures.is_empty(),
+        "Wait for pending saves and on-save jobs before recovering"
+    );
+    let snapshot = &recovered.snapshot;
+    ensure!(
+        RecoveryDiskStatus::sample(snapshot) == expected_disk,
+        "file changed while waiting; run :recover again"
+    );
+    // In the form the paths of documents have, to find the one that is open.
+    let path = snapshot
+        .path
+        .as_ref()
+        .map(|path| helix_stdx::path::canonicalize(snapshot.cwd.join(path)));
+    let target = match path.as_deref() {
+        Some(path) => cx.editor.document_by_path(path),
+        None => {
+            let doc = doc!(cx.editor);
+            (doc.path().is_none() && !doc.is_modified()).then_some(doc)
+        }
+    };
+    if let Some(doc) = target {
+        ensure!(!doc.is_modified(), "Cannot recover into a modified buffer");
+        ensure!(!doc.readonly, "Cannot recover into a readonly buffer");
+        ensure!(
+            !doc.recovery_pending(),
+            "Wait for pending recovery I/O before recovering"
+        );
+    }
+    let timestamp = recovered.metadata.timestamp.try_into().unwrap_or(i64::MAX);
+    let age = helix_stdx::time::format_relative_time(timestamp, 0);
+    let swap_path = recovered.path().to_owned();
+    if let Some(path) = path {
+        cx.editor.open(&path, Action::Replace)?;
+    } else if doc!(cx.editor).path().is_some() || doc!(cx.editor).is_modified() {
+        cx.editor.new_file(Action::Replace);
+    }
+    cx.editor.enter_normal_mode();
+    let (view, doc) = current!(cx.editor);
+    doc.recover(recovered, view)?;
+    align_view(doc, view, Align::Center);
+    let report = if doc.path().is_some() {
+        format!(
+            "Recovered {} from {age}. Review it, then :write to keep it or undo to go back",
+            doc.display_name()
+        )
+    } else {
+        format!("Recovered an unnamed buffer from {age}. Keep it with :write <file>")
+    };
+    log::info!("{report} (recovery file: {})", swap_path.display());
+    cx.editor.set_warning(report);
+    Ok(())
 }
 
 fn open_impl(cx: &mut compositor::Context, args: Args, action: Action) -> anyhow::Result<()> {
@@ -967,7 +1183,7 @@ fn set_line_ending(
         _ => bail!("invalid line ending"),
     };
     let (view, doc) = current!(cx.editor);
-    doc.line_ending = line_ending;
+    doc.set_line_ending(line_ending);
 
     let mut pos = 0;
     let transaction = Transaction::change(
@@ -1109,6 +1325,7 @@ pub struct WriteAllOptions {
     pub write_scratch: bool,
     pub auto_format: bool,
     pub code_actions: bool,
+    pub automatic: bool,
 }
 
 pub fn write_all_impl(
@@ -1126,6 +1343,9 @@ pub fn write_all_impl(
         .into_iter()
         .filter_map(|id| {
             let doc = doc!(cx.editor, &id);
+            if options.automatic && doc.recovery_requires_save() {
+                return None;
+            }
             if !doc.is_modified() {
                 return None;
             }
@@ -1226,6 +1446,7 @@ fn write_all(cx: &mut compositor::Context, args: Args, event: PromptEvent) -> an
         WriteAllOptions {
             force: false,
             write_scratch: true,
+            automatic: false,
             auto_format: !args.has_flag(WRITE_NO_FORMAT_FLAG.name),
             code_actions: !args.has_flag(WRITE_NO_CODE_ACTIONS_FLAG.name),
         },
@@ -1246,6 +1467,7 @@ fn force_write_all(
         WriteAllOptions {
             force: true,
             write_scratch: true,
+            automatic: false,
             auto_format: !args.has_flag(WRITE_NO_FORMAT_FLAG.name),
             code_actions: !args.has_flag(WRITE_NO_CODE_ACTIONS_FLAG.name),
         },
@@ -1265,6 +1487,7 @@ fn write_all_quit(
         WriteAllOptions {
             force: false,
             write_scratch: true,
+            automatic: false,
             auto_format: !args.has_flag(WRITE_NO_FORMAT_FLAG.name),
             code_actions: !args.has_flag(WRITE_NO_CODE_ACTIONS_FLAG.name),
         },
@@ -1285,6 +1508,7 @@ fn force_write_all_quit(
         WriteAllOptions {
             force: true,
             write_scratch: true,
+            automatic: false,
             auto_format: !args.has_flag(WRITE_NO_FORMAT_FLAG.name),
             code_actions: !args.has_flag(WRITE_NO_CODE_ACTIONS_FLAG.name),
         },
@@ -4625,6 +4849,22 @@ const WRITE_NO_CODE_ACTIONS_FLAG: Flag = Flag {
 };
 
 pub const TYPABLE_COMMAND_LIST: &[TypableCommand] = &[
+    TypableCommand {
+        name: "recover",
+        aliases: &["rec"],
+        doc: "Recover unsaved changes after a crash, without writing the file. Takes a file or a recovery file (default: the current buffer).",
+        fun: recover,
+        completer: CommandCompleter::positional(&[completers::filename]),
+        signature: Signature { positionals: (0, Some(1)), ..Signature::DEFAULT },
+    },
+    TypableCommand {
+        name: "preserve",
+        aliases: &["pre"],
+        doc: "Write a recovery file for the current buffer now, without saving the buffer.",
+        fun: preserve,
+        completer: CommandCompleter::none(),
+        signature: Signature { positionals: (0, Some(0)), ..Signature::DEFAULT },
+    },
     TypableCommand {
         name: "exit",
         aliases: &["x", "xit"],

@@ -863,6 +863,16 @@ impl Application {
                 return false;
             }
 
+            // Input is biased below; service recovery deadlines even during continuous typing.
+            if let Some(result) =
+                futures_util::FutureExt::now_or_never(std::future::poll_fn(|cx| {
+                    self.editor.poll_recovery(cx)
+                }))
+            {
+                self.handle_editor_event(EditorEvent::Recovery(result))
+                    .await;
+            }
+
             use futures_util::StreamExt;
 
             // The frames of a smooth scroll do not keep the editor busy: a test sees the
@@ -930,6 +940,7 @@ impl Application {
                         // (atomic_save's rename/fsync dance over the still-open temp file) makes this race observable.
                         // Errors produce an event too, so it cannot hang.
                         if _idle_handled
+                            && !self.editor.recovery_pending()
                             && self.editor.write_count == 0
                             && self.editor.pending_quit.is_none()
                             && self.jobs.wait_futures.is_empty()
@@ -1278,25 +1289,19 @@ impl Application {
             }
         };
 
-        let doc = match self.editor.document_mut(doc_save_event.doc_id) {
-            None => {
-                warn!(
-                    "received document saved event for non-existent doc id: {}",
-                    doc_save_event.doc_id
-                );
-
-                return;
-            }
-            Some(doc) => doc,
-        };
+        if self.editor.document(doc_save_event.doc_id).is_none() {
+            warn!(
+                "received document saved event for non-existent doc id: {}",
+                doc_save_event.doc_id
+            );
+            return;
+        }
 
         debug!(
             "document {:?} saved with revision {}",
-            doc.path(),
-            doc_save_event.revision
+            doc_save_event.path, doc_save_event.revision
         );
 
-        doc.set_last_saved_revision(doc_save_event.revision, doc_save_event.save_time);
         // A file saved (under a new name, say) is a recent one.
         let saved_path = doc_save_event.path.clone();
         self.editor.record_recent_file(&saved_path);
@@ -1333,8 +1338,7 @@ impl Application {
             Size::HumanReadable(size, SUFFIX[i])
         };
 
-        self.editor
-            .set_doc_path(doc_save_event.doc_id, &doc_save_event.path);
+        self.editor.finish_save(&doc_save_event);
         // TODO: fix being overwritten by lsp
         self.editor.set_status(format!(
             "'{}' written, {lines}L {size}",
@@ -1571,6 +1575,16 @@ impl Application {
         log::debug!("received editor event: {:?}", event);
 
         match event {
+            EditorEvent::Recovery(result) => {
+                match result {
+                    Ok(Some(message)) => self.editor.set_warning(message),
+                    Ok(None) => return false,
+                    Err(error) => self
+                        .editor
+                        .set_error(format!("Cannot preserve recovery snapshot: {error:#}")),
+                }
+                helix_event::request_redraw();
+            }
             EditorEvent::DocumentSaved(event) => {
                 self.handle_document_write(event);
                 self.render().await;
@@ -2482,6 +2496,10 @@ impl Application {
 
         self.restore_term()?;
 
+        for path in &self.editor.retained_recovery_backups {
+            eprintln!("Recovery backup retained: {}", path.display());
+        }
+
         for err in close_errs {
             self.editor.exit_code = 1;
             eprintln!("Error: {}", err);
@@ -2757,6 +2775,11 @@ impl Application {
 
         // The recent files noted and not yet written (a tiny file).
         self.editor.flush_recent_files();
+        if errs.is_empty() {
+            // Signals also reach this routine, but only explicit quits empty the view tree.
+            let intentional = self.editor.should_close();
+            errs.extend(self.editor.close_recovery(intentional));
+        }
 
         errs
     }

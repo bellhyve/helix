@@ -1,5 +1,7 @@
 | Name | Description |
 | --- | --- |
+| `:recover`, `:rec` | Recover unsaved changes after a crash, without writing the file. Takes a file or a recovery file (default: the current buffer). |
+| `:preserve`, `:pre` | Write a recovery file for the current buffer now, without saving the buffer. |
 | `:exit`, `:x`, `:xit` | Write changes to disk if the buffer is modified and then quit. Accepts an optional path (:exit some/path.txt). |
 | `:exit!`, `:x!`, `:xit!` | Force write changes to disk, creating necessary subdirectories, if the buffer is modified and then quit. Accepts an optional path (:exit! some/path.txt). |
 | `:quit`, `:q` | Close the current view. |

@@ -722,6 +722,8 @@ fn typable_permissions(name: &str) -> Option<&'static [Permission]> {
         | "cquit"
         | "cquit!" => &[Windows],
         // writing files
+        "preserve" => &[Files],
+        "recover" => &[Files, Windows, Edit],
         "write" | "write!" | "write-all" | "write-all!" | "update" | "move" | "move!" => &[Files],
         "exit"
         | "exit!"
@@ -931,6 +933,8 @@ mod tests {
         assert_eq!(needs("sh", &["ls"]), Some(vec![Shell]));
         assert_eq!(needs("!", &[]), Some(vec![Shell]));
         assert_eq!(needs("w", &[]), Some(vec![Files]));
+        assert_eq!(needs("pre", &[]), Some(vec![Files]));
+        assert_eq!(needs("rec", &[]), Some(vec![Files, Windows, Edit]));
         assert_eq!(needs("wq", &[]), Some(vec![Files, Windows]));
         assert_eq!(needs("vs", &[]), Some(vec![Windows]));
         assert_eq!(needs("set", &["scrolloff", "3"]), Some(vec![Config]));

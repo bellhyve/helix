@@ -42,6 +42,7 @@
 - [`[editor.scrollbar]` Section](#editorscrollbar-section)
 - [`[editor.workspace-trust]` Section](#editorworkspace-trust-section)
 - [`[editor.persistence]` Section](#editorpersistence-section)
+- [`[editor.recovery]` Section](#editorrecovery-section)
 - [Window resizing and focus mode](#window-resizing-and-focus-mode)
 - [Welcome screen](#welcome-screen)
 - [Window title](#window-title)
@@ -1696,3 +1697,44 @@ undo = true
   made from insert mode, before the edit is committed) are not in it.
 - The undo files are not removed when their file is deleted; delete the folder to forget
   every history.
+
+### `[editor.recovery]` Section
+
+Crash recovery, like Vim's swap files: unsaved changes are copied to a recovery file as you
+type, so that a crash, a killed process or a closed terminal doesn't lose them. Off by default.
+
+```toml
+[editor.recovery]
+enable = true
+```
+
+When you open a file that has unsaved changes to recover, Helix says so:
+
+- `:recover` brings them back as one edit. The file isn't written: review the text, then
+  `:write` to keep it, or undo to go back. If the file changed on disk in the meantime, Helix
+  asks first.
+- `:recover <file>` recovers another file, or a given recovery file when there are several.
+- `:preserve` writes a recovery file now, even with `enable = false`.
+
+If the file is being edited in another running Helix, you are told that instead.
+
+| Key | Description | Default |
+| --- | ----------- | ------- |
+| `enable` | whether to write recovery files, and look for them when opening a file | `false` |
+| `update-time` | seconds a change waits, at most, before the recovery file is updated | `4` |
+| `update-count` | characters changed that update it sooner | `200` |
+| `size-threshold` | largest buffer to write recovery files for, in bytes (`0`: no limit) | `0` |
+| `directories` | where to write recovery files: the first that works. `"."` is the directory of the edited file | `[".", "~/.local/state/helix/recovery"]` |
+| `keep-recovered` | whether to keep a backup of what was recovered even once it is saved | `false` |
+
+- Recovery files are named `.helix-recovery-<name>-<random>.swp`. They are removed when you
+  close the buffer or quit, `:quit!` included. One left by a crash or a closed terminal stays
+  until you recover or delete it; Helix only mentions it if it differs from the file.
+- What you recovered but never saved is not thrown away: closing the buffer leaves it in a
+  `.helix-recovered-*.recovered` file, and Helix prints its path on exit. `:recover <file>`
+  reads it.
+- Recovery files hold the text of the buffer, so treat them like the file itself. Only you can
+  read them (mode `0600`; on Windows, the permissions of the directory apply). To keep them out
+  of your projects, set `directories = ["~/.local/state/helix/recovery"]`.
+- Unnamed buffers are recovered too, from the directory Helix was started in. Undo history is
+  not: see [Persistent undo](#persistent-undo).
