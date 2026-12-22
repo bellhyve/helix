@@ -678,7 +678,7 @@ fn write_impl(
                 });
             if fmt_job.is_none() {
                 if let Err(err) = editor.save(doc_id, path, force) {
-                    editor.set_error(format!("Error saving: {}", err));
+                    return Some(Job::new(async move { Err(err) }).wait_before_exiting());
                 }
             }
             fmt_job
@@ -813,6 +813,7 @@ fn write_buffer_close(
         return Ok(());
     }
 
+    let document_id = doc!(cx.editor).id();
     write_impl(
         cx,
         args.first(),
@@ -823,7 +824,7 @@ fn write_buffer_close(
         },
     )?;
 
-    buffer_close_by_ids_impl(cx, &[view!(cx.editor).doc], false)
+    buffer_close_by_ids_impl(cx, &[document_id], false)
 }
 
 fn force_write_buffer_close(
@@ -835,6 +836,7 @@ fn force_write_buffer_close(
         return Ok(());
     }
 
+    let document_id = doc!(cx.editor).id();
     write_impl(
         cx,
         args.first(),
@@ -845,7 +847,7 @@ fn force_write_buffer_close(
         },
     )?;
 
-    buffer_close_by_ids_impl(cx, &[view!(cx.editor).doc], false)
+    buffer_close_by_ids_impl(cx, &[document_id], false)
 }
 
 fn new_file(cx: &mut compositor::Context, _args: Args, event: PromptEvent) -> anyhow::Result<()> {
@@ -1186,7 +1188,7 @@ pub fn write_all_impl(
                     });
                 if fmt_job.is_none() {
                     if let Err(err) = editor.save::<PathBuf>(doc_id, None, force) {
-                        editor.set_error(format!("Error saving: {}", err));
+                        return Some(Job::new(async move { Err(err) }).wait_before_exiting());
                     }
                 }
                 fmt_job

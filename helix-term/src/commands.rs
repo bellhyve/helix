@@ -5409,9 +5409,9 @@ async fn make_format_callback(
 ) -> anyhow::Result<job::Callback> {
     let format = format.await;
 
-    let call: job::Callback = Callback::Editor(Box::new(move |editor| {
+    let call: job::Callback = Callback::Followup(Box::new(move |editor| {
         if !editor.documents.contains_key(&doc_id) {
-            return;
+            return None;
         }
 
         // The view can be closed while the formatter runs. The formatting is
@@ -5435,20 +5435,21 @@ async fn make_format_callback(
                 Err(err) => {
                     if write.is_none() {
                         editor.set_error(err.to_string());
-                        return;
+                        return None;
                     }
                     log::info!("failed to format '{}': {err}", doc.display_name());
                 }
             }
         } else if write.is_none() {
-            return;
+            return None;
         }
 
         if let Some((path, force)) = write {
             if let Err(err) = editor.save(doc_id, path, force) {
-                editor.set_error(format!("Error saving: {}", err));
+                return Some(job::Job::new(async move { Err(err) }).wait_before_exiting());
             }
         }
+        None
     }));
 
     Ok(call)

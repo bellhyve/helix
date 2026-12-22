@@ -407,6 +407,25 @@ async fn test_write_scratch_to_new_path_force_creates_file() -> anyhow::Result<(
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn test_write_buffer_close_keeps_the_buffer_when_the_save_is_refused() -> anyhow::Result<()> {
+    // With auto-format on, the save starts from a job, after the command returned.
+    let mut config = helpers::test_config();
+    config.editor.auto_format = true;
+    let mut app = helpers::AppBuilder::new().with_config(config).build()?;
+    let id = doc!(app.editor).id();
+    test_key_sequence(
+        &mut app,
+        Some(":wbc<ret>"),
+        Some(&|app| {
+            assert_eq!(&Severity::Error, app.editor.get_status().unwrap().1);
+            assert_eq!(id, doc!(app.editor).id(), "nothing was saved");
+        }),
+        false,
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn test_write_scratch_no_path_fails() -> anyhow::Result<()> {
     helpers::test_key_sequence_with_input_text(
         None,
